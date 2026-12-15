@@ -18,6 +18,7 @@ limitations under the License.
 package api
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,8 @@ import (
 	"time"
 
 	echo "github.com/labstack/echo/v4"
+	"github.com/rs/zerolog"
+	zlog "github.com/rs/zerolog/log"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
@@ -98,6 +101,64 @@ func TestNewContextMiddlewareRecordsTraceParentAndStatus(t *testing.T) {
 	assertHasAttribute(t, attrs, "url.path", "/v1/chat/completions")
 	assertHasAttribute(t, attrs, "http.request.method", http.MethodPost)
 	assertHasAttribute(t, attrs, "nvcf.function.id", "fn-chat")
+}
+
+func TestNewContextMiddlewareKeepsUpstreamErrorTextOutOfTelemetry(t *testing.T) {
+	const sentinel = "prompt-sentinel-7f3a"
+	spanRecorder := tracetest.NewSpanRecorder()
+	tracerProvider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spanRecorder))
+	t.Cleanup(func() { _ = tracerProvider.Shutdown(context.Background()) })
+	oldTracer := telemetry.Tracer
+	telemetry.Tracer = sync.OnceValue(func() trace.Tracer { return tracerProvider.Tracer("test") })
+	t.Cleanup(func() { telemetry.Tracer = oldTracer })
+	var logs bytes.Buffer
+	oldLogger := zlog.Logger
+	zlog.Logger = zerolog.New(&logs)
+	t.Cleanup(func() { zlog.Logger = oldLogger })
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
+		logs.Reset()
+		e := echo.New()
+		e.Use(NewContextMiddleware(config.Default()))
+		e.POST("/v1/chat/completions", func(ec echo.Context) error {
+			body := []byte(`{"error":{"message":"bad input: ` + sentinel + `"}}`)
+			return provider.NewUpstreamHTTPError(status, http.Header{}, body)
+		})
+		req := httptest.NewRequest(
+			http.MethodPost,
+			"/v1/chat/completions",
+			strings.NewReader(`{"model":"fn-chat/company-name/model-name","messages":[{"role":"user","content":"hello"}]}`),
+		)
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+
+		e.ServeHTTP(rec, req)
+
+		// The client response is unchanged; logs and the span carry no upstream text.
+		if rec.Code != status || !strings.Contains(rec.Body.String(), sentinel) {
+			t.Fatalf("response = %d %q, want %d with the upstream message", rec.Code, rec.Body.String(), status)
+		}
+		if strings.Contains(logs.String(), sentinel) {
+			t.Fatalf("status %d: logs contain upstream text: %s", status, logs.String())
+		}
+		spans := spanRecorder.Ended()
+		span := spans[len(spans)-1]
+		recorded := false
+		for _, event := range span.Events() {
+			for _, attr := range event.Attributes {
+				recorded = recorded || attr.Key == "exception.message"
+				if strings.Contains(attr.Value.Emit(), sentinel) {
+					t.Fatalf("status %d: span event %q attribute %q contains upstream text", status, event.Name, attr.Key)
+				}
+			}
+		}
+		if !recorded {
+			t.Fatalf("status %d: span recorded no error", status)
+		}
+	}
+	if !strings.Contains(logs.String(), "completed http request") {
+		t.Fatalf("no completion log for the 5xx: %s", logs.String())
+	}
 }
 
 func TestNewContextMiddlewareRecordsServiceScopedHTTPMetrics(t *testing.T) {
