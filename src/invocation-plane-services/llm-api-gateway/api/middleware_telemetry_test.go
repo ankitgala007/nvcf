@@ -216,7 +216,10 @@ func TestGatewayRoutesKeepUpstreamErrorTextOutOfTelemetry(t *testing.T) {
 
 			rec := servePassthroughRequest(t, newPassthroughAPI(t, upstream.URL), tt.path, tt.clientBody)
 
-			// The client still sees the upstream message; telemetry does not.
+			// The client still sees the upstream status and message; telemetry does not.
+			if rec.Code != tt.status {
+				t.Fatalf("client status = %d, want %d: %q", rec.Code, tt.status, rec.Body.String())
+			}
 			if !strings.Contains(rec.Body.String(), sentinel) {
 				t.Fatalf("client response lost the upstream message: %d %q", rec.Code, rec.Body.String())
 			}
